@@ -47,37 +47,45 @@ fn benchmark(parents: usize, mutation: f64) {
 }
 
 fn evaluations_to_target() {
-    let mut counts = [0; 51];
-    for (seed, count) in counts.iter_mut().enumerate() {
-        let plan = Plan {
-            survivors: 16,
-            offspring: 64,
-            parents: 2,
-            controls: Rates {
-                mutation: 1.0 / 64.0,
-                tournament: 3,
-                crossover: 0.8,
+    use evoforge::experiment::{Experiment, summarize};
+    let experiment = Experiment {
+        target: 64.0,
+        budget: 64_016,
+        sample_every: None,
+    };
+    let plan = Plan {
+        survivors: 16,
+        offspring: 64,
+        parents: 2,
+        controls: Rates {
+            mutation: 1.0 / 64.0,
+            tournament: 3,
+            crossover: 0.8,
+        },
+    };
+    let trials: Vec<_> = experiment
+        .run(
+            0..51,
+            |_| vec![0u64; 16],
+            plan,
+            |g| g.count_ones() as f64,
+            || Operators {
+                select: tournament,
+                inherit: global,
+                breed: uniform_bits,
+                mutate: flip_bits,
+                survive: elitist,
+                adapt: fixed,
             },
-        };
-        let mut engine = Engine::new(seed as u64, [0u64; 16], plan, |g| g.count_ones() as f64);
-        let mut ops = Operators {
-            select: tournament,
-            inherit: global,
-            breed: uniform_bits,
-            mutate: flip_bits,
-            survive: elitist,
-            adapt: fixed,
-        };
-        while engine.stats().best_ever < 64.0 && engine.stats().generation < 1000 {
-            engine.step(&mut ops).unwrap();
-        }
-        assert_eq!(engine.stats().best_ever, 64.0);
-        *count = engine.stats().evaluations;
-    }
-    counts.sort_unstable();
+            |_, _| (),
+        )
+        .map(|trial| trial.unwrap().outcome)
+        .collect();
+    let result = summarize(&trials);
+    assert_eq!(result.successes, result.trials);
     println!(
         "OneMax from zero, 51 seeds: median {} evaluations to optimum",
-        counts[25]
+        result.median_evaluations.unwrap()
     );
 }
 

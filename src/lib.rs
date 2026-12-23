@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod engine;
+pub mod experiment;
 pub mod operators;
 
 pub use engine::*;
