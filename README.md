@@ -53,6 +53,45 @@ Pass an initializer, plan, evaluator, fresh operator factory and measurement
 function. The lazy iterator yields one trial at a time; keep just the outcomes
 for `experiment::summarize`. Set `sample_every: None` to bypass measurement.
 
+## Heavy-tailed mutation
+
+Draw one strength **k per offspring**, then independently flip each bit with
+probability k/n. This makes k the expected number of flips, not an exact count.
+With center x = 1, the probability of k is proportional to k^(-β) for integers
+1 through floor(n/2). With a movable center the weight is (1 + |k − x|)^(-β).
+For example, replace the inheritance operator in the 64-bit search below with:
+
+~~~rust
+use evoforge::operators::heavy_tail_rate;
+let inherit = heavy_tail_rate::<u64>(64, 1.5, |parents, _| {
+    (parents[0].controls().mutation * 64.0).round() as usize
+});
+~~~
+
+The sampled rate belongs to the child. Its descendants can use that value as
+their center, or the callback can return 1 for a fresh draw each time. Supply
+initial centers in range. No stagnation or diversity threshold is involved.
+
+The sampler builds alias tables once in O(n) space and time, then takes expected
+O(1) time per draw even when x changes. The single-word kernel handles 64 bits
+in parallel. For longer packed genomes use `flip_words` with n = 64 × word count.
+It skips unchanged spans for sparse rates and uses word masks for dense rates.
+The mutation benchmark excludes genome cloning and fitness evaluation.
+
+~~~sh
+cargo bench --bench mutation
+cargo run --release --example compare -- --plateau 1000 100000 1024 > plateau.csv
+~~~
+
+The plateau study starts with eight identical 61-one genomes and 16 children
+per generation. It compares fixed 1/64, multiplicative inheritance, and heavy
+mutation (β = 1.5) with fixed or inherited center. Flat fitness never reaches
+the target: this is a neutral drift control. Jump3 rewards staying on the
+plateau over falling off it. CSV records both normalized genome distance and
+`strength_sd`, the within-population standard deviation of n × mutation rate.
+With one parent, escape from any plateau genotype has the same chance at a given
+rate. This experiment does not isolate a causal benefit of genome diversity.
+
 ## A self-adjusting search
 
 This example maximizes the number of set bits in a 64-bit word. It combines two

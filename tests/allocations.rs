@@ -31,3 +31,24 @@ fn steady_state_reuses_genomes_and_parent_storage() {
     });
     assert_eq!(info.count_total, 0);
 }
+
+#[test]
+fn moving_heavy_tail_and_packed_flips_allocate_only_at_setup() {
+    use rand::SeedableRng;
+    let mut rng = evoforge::Rng::seed_from_u64(31);
+    let mut genome = [0u64; 64];
+    let mut rates = Rates {
+        mutation: 0.0,
+        tournament: 1,
+        crossover: 0.0,
+    };
+    let tail = HeavyTail::new(4096, 1.5);
+    let info = allocation_counter::measure(|| {
+        for x in 1..=2048 {
+            rates.mutation = tail.rate(x, &mut rng);
+            flip_words(&mut genome, &rates, &mut rng);
+        }
+        std::hint::black_box(&genome);
+    });
+    assert_eq!(info.count_total, 0);
+}
