@@ -134,7 +134,7 @@ impl Experiment {
                 let done =
                     reached || engine.plan.offspring as u64 > self.budget - stats.evaluations;
                 if let Some(interval) = self.sample_every {
-                    let bucket = stats.evaluations / interval.get();
+                    let bucket = stats.evaluations / interval;
                     if done || last_bucket != Some(bucket) {
                         samples.push(Sample {
                             stats,
