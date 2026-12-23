@@ -12,7 +12,7 @@ fn rates(p: f64) -> Rates {
 #[test]
 fn independent_flip_rates_cover_sparse_dense_and_boundary_cases() {
     let mut rng = Rng::seed_from_u64(42);
-    for p in [0.0, 1.0 / 64.0, 0.15, 0.5, 0.83, 1.0] {
+    for p in (0..=64).map(|k| k as f64 / 64.0).chain([0.15, 0.83]) {
         let mut flips = 0;
         let mut adjacent = 0;
         for _ in 0..20_000 {

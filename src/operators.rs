@@ -1,4 +1,7 @@
 //! Built-in operators. Use these directly or supply functions with the same signatures.
+mod heavy_tail;
+pub use heavy_tail::{HeavyTail, heavy_tail_rate};
+
 use crate::{Individual, Parents, Plan, Rng, RngExt, Stats};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -110,7 +113,59 @@ fn sample_mask(mut p: f64, rng: &mut Rng) -> u64 {
 
 /// Flip each bit independently with the child's mutation probability.
 pub fn flip_bits(bits: &mut u64, rates: &Rates, rng: &mut Rng) {
-    *bits ^= sample_mask(rates.mutation, rng);
+    let strength = rates.mutation * 64.0;
+    let k = strength as u64;
+    // Short binary fractions take at most three draws in the general kernel.
+    if k < 64 && k & 7 != 0 && k as f64 == strength {
+        // For k/64 compare 64 independent six-bit draws to k, bit-sliced
+        // from least to most significant. A new digit combines the previous
+        // mask with AND for a zero threshold bit or OR for a one.
+        let mut mask = 0;
+        for bit in 0..6 {
+            let word = rng.random::<u64>();
+            mask = if k & (1 << bit) == 0 {
+                mask & word
+            } else {
+                mask | word
+            };
+        }
+        *bits ^= mask;
+    } else {
+        *bits ^= sample_mask(rates.mutation, rng);
+    }
+}
+
+/// Independent bit mutation on a packed genome (all bits are active). For
+/// sparse rates, skip unchanged spans using geometric gaps rather than scanning
+/// every word. Pair with a single [heavy_tail_rate] draw per genome, not per word.
+pub fn flip_words<G: AsMut<[u64]>>(genome: &mut G, rates: &Rates, rng: &mut Rng) {
+    let words = genome.as_mut();
+    let p = rates.mutation;
+    assert!((0.0..=1.0).contains(&p));
+    if p == 0.0 || words.is_empty() {
+        return;
+    }
+    // A single f64 uniform cannot resolve arbitrarily rare first-position hits.
+    if !(f64::EPSILON..1.0 / 64.0).contains(&p) || words.len() == 1 {
+        for word in words {
+            flip_bits(word, rates, rng);
+        }
+        return;
+    }
+    let end = words.len().checked_mul(64).expect("packed genome too long");
+    let scale = 1.0 / (-p).ln_1p();
+    let mut index = 0usize;
+    while index < end {
+        // Number of failures before the next success. Advancing past every
+        // hit ensures there are no duplicate flips or temporary index sets.
+        let gap = (1.0 - rng.random::<f64>()).ln() * scale;
+        index = index.saturating_add(gap as usize);
+        if index >= end {
+            break;
+        }
+        words[index / 64] ^= 1 << (index % 64);
+        index += 1;
+    }
 }
 
 /// Swap two distinct positions without changing the set of genes.
