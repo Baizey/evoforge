@@ -13,6 +13,46 @@ cargo run --release --example tsp     # Minimize a closed tour through 32 cities
 cargo bench --bench generation
 ~~~
 
+## Compare strategies
+
+~~~sh
+cargo run --release --example compare                       # 200 matched seeds, 100000 evaluations each
+cargo run --release --example compare -- 1000 100000         # change seed count and cap
+cargo run --release --example compare -- 200 100000 1024 > traces.csv
+~~~
+
+The comparison crosses two independent settings on OneMax and Jump(64, 3):
+
+| Treatment | Offspring per generation (λ) | Mutation probability per bit |
+| --- | --- | --- |
+| fixed | 16 | 1/64 |
+| adaptive | one-fifth rule, 8–256 | 1/64 |
+| heritable | 16 | inherited, multiplied or divided by 1.5 |
+| both | one-fifth rule, 8–256 | inherited, multiplied or divided by 1.5 |
+
+Every treatment starts with the same eight random genomes per seed, λ = 16 and
+mutation probability 1/64. Inherited rates stay within [0.5/64, 6/64]. All use
+one parent, two-way tournaments, and elitism with randomized ties. Matching
+initial conditions does not force identical random draws after strategies diverge.
+
+The table goes to stderr. **Median hit** counts only solved runs. **Evaluations
+per success** includes the cost of unsuccessful attempts. A dash means there
+were no observations for that statistic. Terminal diversity and mutation are
+averaged separately for solved and unsolved trials, not at a common time.
+Diversity is the mean fraction of differing bits across distinct pairs of survivors.
+
+The optional third argument enables CSV on stdout. Samples record initialization,
+the first completed generation crossing each evaluation interval, and termination.
+Use interval 1 for every generation. Costs include the initial population and
+entire batches; the last batch is skipped if it would exceed the cap. Mutation
+is the survivors' mean; next_lambda is the controller's next proposal. Filter on
+terminal=true for one outcome per seed, problem and treatment.
+
+For custom studies, see `experiment::Experiment::run` in `src/experiment.rs`.
+Pass an initializer, plan, evaluator, fresh operator factory and measurement
+function. The lazy iterator yields one trial at a time; keep just the outcomes
+for `experiment::summarize`. Set `sample_every: None` to bypass measurement.
+
 ## A self-adjusting search
 
 This example maximizes the number of set bits in a 64-bit word. It combines two
