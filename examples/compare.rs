@@ -13,17 +13,33 @@ use std::{
     num::NonZeroU64,
 };
 
-const MU: usize = 8;
-
-fn initialize(seed: u64) -> Vec<u64> {
-    // Distinct from the engine's stream. All treatments start with the same genomes.
-    let mut rng = Rng::seed_from_u64(!seed);
-    (0..MU).map(|_| rng.random()).collect()
+#[derive(Clone, Copy)]
+struct Sizes {
+    mu: usize,
+    lambda: usize,
 }
 
-fn homogeneous(_: u64) -> Vec<u64> {
+impl Sizes {
+    fn new(mu: usize, lambda: Option<usize>) -> Result<Self, &'static str> {
+        let lambda = lambda.unwrap_or_else(|| mu.saturating_mul(2));
+        if mu == 0 || lambda == 0 || mu.checked_add(lambda).is_none() {
+            return Err(
+                "expected positive population and offspring counts with a representable sum",
+            );
+        }
+        Ok(Self { mu, lambda })
+    }
+}
+
+fn initialize(seed: u64, mu: usize) -> Vec<u64> {
+    // Distinct from the engine's stream. All treatments start with the same genomes.
+    let mut rng = Rng::seed_from_u64(!seed);
+    (0..mu).map(|_| rng.random()).collect()
+}
+
+fn homogeneous(_: u64, mu: usize) -> Vec<u64> {
     // Jump(64, 3)'s local optimum. All genomes and initial strategies agree.
-    vec![u64::MAX >> 3; MU]
+    vec![u64::MAX >> 3; mu]
 }
 
 #[derive(Clone, Copy)]
@@ -42,16 +58,23 @@ struct Metrics {
 }
 
 fn measure(population: &[Individual<u64, Rates>], next: &Plan<Rates>) -> Metrics {
-    let mut distance = 0u64;
+    // Each bit separates its set carriers from its unset carriers. Their
+    // product counts every unordered pair that differs at that bit exactly once.
+    let mut ones = [0usize; 64];
     let mut sum = 0.0;
-    for (i, a) in population.iter().enumerate() {
-        sum += a.controls().mutation;
-        for b in &population[..i] {
-            distance += (a.genome() ^ b.genome()).count_ones() as u64;
+    for item in population {
+        sum += item.controls().mutation;
+        let word = *item.genome();
+        for (bit, count) in ones.iter_mut().enumerate() {
+            *count += ((word >> bit) & 1) as usize;
         }
     }
     let n = population.len();
-    let pairs = n * (n - 1) / 2;
+    let distance = ones
+        .into_iter()
+        .map(|k| k as u128 * (n - k) as u128)
+        .sum::<u128>();
+    let pairs = n as u128 * (n - 1) as u128 / 2;
     let mean_rate = sum / n as f64;
     let variance = population
         .iter()
@@ -114,13 +137,14 @@ fn trials(
     experiment: Experiment,
     runs: u64,
     fitness: fn(&u64) -> f64,
-    initial: fn(u64) -> Vec<u64>,
+    initial: fn(u64, usize) -> Vec<u64>,
+    sizes: Sizes,
     adaptive: bool,
     mutation: Mutation,
 ) -> impl Iterator<Item = Result<Trial<Metrics>, ExperimentError>> {
     let plan = Plan {
-        survivors: MU,
-        offspring: 16,
+        survivors: sizes.mu,
+        offspring: sizes.lambda,
         parents: 1,
         controls: Rates {
             mutation: 1.0 / 64.0,
@@ -130,11 +154,15 @@ fn trials(
     };
     experiment.run(
         0..runs,
-        initial,
+        move |seed| initial(seed, sizes.mu),
         plan,
         fitness,
         move || {
-            let mut adjust = one_fifth(2.0, 8, 256);
+            let mut adjust = one_fifth(
+                2.0,
+                (sizes.lambda / 2).max(1),
+                sizes.lambda.saturating_mul(16),
+            );
             let mut inherit = heritable_rate(1.5, 0.5 / 64.0, 6.0 / 64.0);
             let mut heavy =
                 matches!(mutation, Mutation::Heavy | Mutation::InheritedHeavy).then(|| {
@@ -208,7 +236,18 @@ fn write_trace(
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1).peekable();
-    let plateau = args.next_if(|arg| arg == "--plateau").is_some();
+    let mut plateau = false;
+    let mut mu = None;
+    let mut lambda = None;
+    while let Some(flag) = args.next_if(|arg| arg.starts_with("--")) {
+        match flag.as_str() {
+            "--plateau" => plateau = true,
+            "--mu" => mu = Some(args.next().ok_or("missing --mu count")?.parse()?),
+            "--lambda" => lambda = Some(args.next().ok_or("missing --lambda count")?.parse()?),
+            _ => return Err(format!("unknown argument {flag}").into()),
+        }
+    }
+    let sizes = Sizes::new(mu.unwrap_or(if plateau { 512 } else { 8 }), lambda)?;
     let runs = args
         .next()
         .as_deref()
@@ -218,7 +257,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let budget = args.next().as_deref().unwrap_or("100000").parse()?;
     let interval = args.next().map(|x| x.parse::<NonZeroU64>()).transpose()?;
     if args.next().is_some() {
-        return Err("usage: compare [--plateau] [seeds [budget [csv_interval]]]".into());
+        return Err(
+            "usage: compare [--plateau] [--mu N] [--lambda N] [seeds [budget [csv_interval]]]"
+                .into(),
+        );
+    }
+    if sizes.mu as u64 > budget {
+        return Err("initial population exceeds evaluation budget".into());
     }
     let mut csv = io::BufWriter::new(io::stdout().lock());
     if interval.is_some() {
@@ -227,7 +272,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             "problem,treatment,seed,generation,evaluations,current_best,best_ever,population,next_lambda,mean_mutation,diversity,strength_sd,stagnant,terminal,reached"
         )?;
     }
-    eprintln!("Seeds: 0..{runs}, budget: {budget} evaluations per run");
+    eprintln!(
+        "Seeds: 0..{runs}, budget: {budget} evaluations per run, μ={}, initial λ={}",
+        sizes.mu, sizes.lambda
+    );
     eprintln!(
         "Terminal means: genome diversity / mutation probability / SD of n*p, split by outcome"
     );
@@ -243,7 +291,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     let (initial, first, treatments) = if plateau {
         (
-            homogeneous as fn(u64) -> Vec<u64>,
+            homogeneous as fn(u64, usize) -> Vec<u64>,
             ("Flat", 1.0, (|_: &u64| 0.0) as fn(&u64) -> f64),
             [
                 ("fixed", false, Mutation::Fixed),
@@ -254,7 +302,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
     } else {
         (
-            initialize as fn(u64) -> Vec<u64>,
+            initialize as fn(u64, usize) -> Vec<u64>,
             (
                 "OneMax",
                 64.0,
@@ -279,7 +327,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             let mut outcomes = Vec::new();
             let mut solved = Endpoint::default();
             let mut unsolved = Endpoint::default();
-            for trial in trials(experiment, runs, fitness, initial, adaptive, mutation) {
+            for trial in trials(
+                experiment, runs, fitness, initial, sizes, adaptive, mutation,
+            ) {
                 let trial = trial?;
                 let outcome = trial.outcome;
                 outcomes.push(outcome);
@@ -309,6 +359,70 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn distance_from_bit_counts_matches_exhaustive_pairs() {
+    for mu in [1, 2, 8, 63, 512] {
+        let genomes = initialize(123, mu);
+        let mut sum = 0u64;
+        for (i, a) in genomes.iter().enumerate() {
+            for b in &genomes[..i] {
+                sum += (a ^ b).count_ones() as u64;
+            }
+        }
+        let expected = sum as f64 / (64 * (mu * (mu - 1) / 2).max(1)) as f64;
+        let experiment = Experiment {
+            target: 1.0,
+            budget: mu as u64,
+            sample_every: NonZeroU64::new(1),
+        };
+        let trial = trials(
+            experiment,
+            1,
+            |_| 0.0,
+            |_, size| initialize(123, size),
+            Sizes::new(mu, None).unwrap(),
+            false,
+            Mutation::Fixed,
+        )
+        .next()
+        .unwrap()
+        .unwrap();
+        assert_eq!(trial.samples[0].metrics.diversity, expected);
+    }
+}
+
+#[test]
+fn survivor_and_offspring_counts_are_independent() {
+    assert!(Sizes::new(0, None).is_err());
+    assert!(Sizes::new(8, Some(0)).is_err());
+    assert!(Sizes::new(usize::MAX, None).is_err());
+    let sizes = Sizes::new(4096, Some(128)).unwrap();
+    let experiment = Experiment {
+        target: 1.0,
+        budget: 4096 + 2 * 128,
+        sample_every: NonZeroU64::new(1),
+    };
+    let trial = trials(
+        experiment,
+        1,
+        |_| 0.0,
+        homogeneous,
+        sizes,
+        false,
+        Mutation::InheritedHeavy,
+    )
+    .next()
+    .unwrap()
+    .unwrap();
+    assert_eq!(trial.outcome.stats.generation, 2);
+    assert!(
+        trial
+            .samples
+            .iter()
+            .all(|s| s.population == 4096 && s.metrics.next_lambda == 128)
+    );
+}
+
+#[test]
 fn neutral_drift_starts_with_identical_genomes_and_rates() {
     let experiment = Experiment {
         target: 1.0,
@@ -320,6 +434,7 @@ fn neutral_drift_starts_with_identical_genomes_and_rates() {
         1,
         |_| 0.0,
         homogeneous,
+        Sizes::new(8, None).unwrap(),
         false,
         Mutation::InheritedHeavy,
     )
@@ -333,7 +448,7 @@ fn neutral_drift_starts_with_identical_genomes_and_rates() {
         trial
             .samples
             .iter()
-            .all(|s| s.population == MU && s.metrics.next_lambda == 16)
+            .all(|s| s.population == 8 && s.metrics.next_lambda == 16)
     );
     assert!(trial.samples.iter().any(|s| s.metrics.strength_sd > 0.0));
     assert_eq!(trial.outcome.stats.stagnant, 64);
@@ -343,7 +458,7 @@ fn neutral_drift_starts_with_identical_genomes_and_rates() {
 fn equal_starts_and_terminal_csv_for_budget_exhaustion() {
     let experiment = Experiment {
         target: 67.0,
-        budget: MU as u64,
+        budget: 8,
         sample_every: NonZeroU64::new(1),
     };
     let mut fixed = trials(
@@ -351,6 +466,7 @@ fn equal_starts_and_terminal_csv_for_budget_exhaustion() {
         2,
         support::jump3,
         initialize,
+        Sizes::new(8, None).unwrap(),
         false,
         Mutation::Fixed,
     );
@@ -359,6 +475,7 @@ fn equal_starts_and_terminal_csv_for_budget_exhaustion() {
         2,
         support::jump3,
         initialize,
+        Sizes::new(8, None).unwrap(),
         true,
         Mutation::Heritable,
     ) {

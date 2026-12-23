@@ -30,7 +30,7 @@ The comparison crosses two independent settings on OneMax and Jump(64, 3):
 | heritable | 16 | inherited, multiplied or divided by 1.5 |
 | both | one-fifth rule, 8–256 | inherited, multiplied or divided by 1.5 |
 
-Every treatment starts with the same eight random genomes per seed, λ = 16 and
+By default, each treatment starts with the same eight random genomes per seed, λ = 16 and
 mutation probability 1/64. Inherited rates stay within [0.5/64, 6/64]. All use
 one parent, two-way tournaments, and elitism with randomized ties. Matching
 initial conditions does not force identical random draws after strategies diverge.
@@ -83,7 +83,7 @@ cargo bench --bench mutation
 cargo run --release --example compare -- --plateau 1000 100000 1024 > plateau.csv
 ~~~
 
-The plateau study starts with eight identical 61-one genomes and 16 children
+The plateau study defaults to 512 identical 61-one genomes and 1,024 children
 per generation. It compares fixed 1/64, multiplicative inheritance, and heavy
 mutation (β = 1.5) with fixed or inherited center. Flat fitness never reaches
 the target: this is a neutral drift control. Jump3 rewards staying on the
@@ -91,6 +91,31 @@ plateau over falling off it. CSV records both normalized genome distance and
 `strength_sd`, the within-population standard deviation of n × mutation rate.
 With one parent, escape from any plateau genotype has the same chance at a given
 rate. This experiment does not isolate a causal benefit of genome diversity.
+
+### Population scale
+
+Pass `--mu` to change the survivor count and `--lambda` to set offspring count
+independently. By default λ starts at 2μ. Plateau runs keep it fixed. In the
+standard comparison the adaptive treatments vary λ between half the initial
+value (rounded down, minimum 1) and 16 times the initial value.
+
+~~~sh
+# Fixed offspring count, independently of the number of survivors
+cargo run --release --example compare -- --plateau --mu 4096 --lambda 1024 200 102400
+
+# Compare a fixed evaluation cap and then a fixed age (12 generations)
+for mu in 8 64 512 4096; do
+    cargo run --release --example compare -- --plateau --mu "$mu" 1000 102400
+    cargo run --release --example compare -- --plateau --mu "$mu" 1000 "$((25*mu))"
+done
+~~~
+
+The initial μ evaluations count toward both budgets. A fixed cap buys fewer
+generations for larger batches; a fixed age spends more evaluations. For the
+neutral control, all runs reach the requested age. For Jump3, solved runs
+stop early. When comparing spread, remember that small populations can miss
+rare strengths. Genome diversity uses per-bit counts rather than enumerating
+all pairs, so its work grows linearly with μ.
 
 ## A self-adjusting search
 
