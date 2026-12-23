@@ -1,0 +1,25 @@
+[package]
+name = "evoforge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Composable evolutionary algorithms with adaptive and heritable controls"
+repository = "https://github.com/Baizey/evoforge"
+
+[features]
+parallel = ["dep:rayon"]
+
+[dependencies]
+rand = { version = "0.10", default-features = false }
+rayon = { version = "1.12", optional = true }
+
+[dev-dependencies]
+allocation-counter = "0.8.1"
+
+[[bench]]
+name = "generation"
+harness = false
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
