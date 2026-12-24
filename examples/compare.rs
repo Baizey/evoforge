@@ -17,17 +17,23 @@ use std::{
 struct Sizes {
     mu: usize,
     lambda: usize,
+    plus: bool,
 }
 
 impl Sizes {
-    fn new(mu: usize, lambda: Option<usize>) -> Result<Self, &'static str> {
+    fn new(mu: usize, lambda: Option<usize>, plus: bool) -> Result<Self, &'static str> {
         let lambda = lambda.unwrap_or_else(|| mu.saturating_mul(2));
         if mu == 0 || lambda == 0 || mu.checked_add(lambda).is_none() {
             return Err(
                 "expected positive population and offspring counts with a representable sum",
             );
         }
-        Ok(Self { mu, lambda })
+        if !plus && lambda < mu {
+            return Err(
+                "offspring-only survival needs lambda >= mu (or explicitly opt into --plus)",
+            );
+        }
+        Ok(Self { mu, lambda, plus })
     }
 }
 
@@ -160,7 +166,7 @@ fn trials(
         move || {
             let mut adjust = one_fifth(
                 2.0,
-                (sizes.lambda / 2).max(1),
+                (sizes.lambda / 2).max(if sizes.plus { 1 } else { sizes.mu }),
                 sizes.lambda.saturating_mul(16),
             );
             let mut inherit = heritable_rate(1.5, 0.5 / 64.0, 6.0 / 64.0);
@@ -190,10 +196,21 @@ fn trials(
                 },
                 breed: clone_first,
                 mutate: flip_bits,
-                survive: unbiased_elitist,
-                adapt: move |stats: &Stats, next: &mut Plan<Rates>| {
+                survive: move |pool: &mut [Individual<u64, Rates>],
+                               old: usize,
+                               plan: &Plan<Rates>,
+                               rng: &mut Rng| {
+                    if sizes.plus {
+                        unbiased_elitist(pool, old, plan, rng);
+                    } else {
+                        offspring_only(pool, old, plan, rng);
+                    }
+                },
+                adapt: move |stats: &Stats,
+                             survivors: &[Individual<u64, Rates>],
+                             next: &mut Plan<Rates>| {
                     if adaptive {
-                        adjust(stats, next);
+                        adjust(stats, survivors, next);
                     }
                 },
             }
@@ -206,6 +223,7 @@ fn write_trace(
     csv: &mut impl Write,
     problem: &str,
     name: &str,
+    plus: bool,
     trial: &Trial<Metrics>,
 ) -> io::Result<()> {
     let outcome = trial.outcome;
@@ -215,7 +233,7 @@ fn write_trace(
         let terminal = s.generation == outcome.stats.generation;
         writeln!(
             csv,
-            "{problem},{name},{},{},{},{},{},{},{},{},{},{},{},{terminal},{}",
+            "{problem},{name},{plus},{},{},{},{},{},{},{},{},{},{},{},{terminal},{}",
             outcome.seed,
             s.generation,
             s.evaluations,
@@ -237,17 +255,19 @@ fn write_trace(
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1).peekable();
     let mut plateau = false;
+    let mut plus = false;
     let mut mu = None;
     let mut lambda = None;
     while let Some(flag) = args.next_if(|arg| arg.starts_with("--")) {
         match flag.as_str() {
             "--plateau" => plateau = true,
+            "--plus" => plus = true,
             "--mu" => mu = Some(args.next().ok_or("missing --mu count")?.parse()?),
             "--lambda" => lambda = Some(args.next().ok_or("missing --lambda count")?.parse()?),
             _ => return Err(format!("unknown argument {flag}").into()),
         }
     }
-    let sizes = Sizes::new(mu.unwrap_or(if plateau { 512 } else { 8 }), lambda)?;
+    let sizes = Sizes::new(mu.unwrap_or(if plateau { 512 } else { 8 }), lambda, plus)?;
     let runs = args
         .next()
         .as_deref()
@@ -258,7 +278,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let interval = args.next().map(|x| x.parse::<NonZeroU64>()).transpose()?;
     if args.next().is_some() {
         return Err(
-            "usage: compare [--plateau] [--mu N] [--lambda N] [seeds [budget [csv_interval]]]"
+            "usage: compare [--plateau] [--plus] [--mu N] [--lambda N] [seeds [budget [csv_interval]]]"
                 .into(),
         );
     }
@@ -269,12 +289,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     if interval.is_some() {
         writeln!(
             csv,
-            "problem,treatment,seed,generation,evaluations,current_best,best_ever,population,next_lambda,mean_mutation,diversity,strength_sd,stagnant,terminal,reached"
+            "problem,treatment,plus,seed,generation,evaluations,current_best,best_ever,population,next_lambda,mean_mutation,diversity,strength_sd,stagnant,terminal,reached"
         )?;
     }
     eprintln!(
-        "Seeds: 0..{runs}, budget: {budget} evaluations per run, μ={}, initial λ={}",
-        sizes.mu, sizes.lambda
+        "Seeds: 0..{runs}, budget: {budget} evaluations per run, μ={}, initial λ={}, survival={}",
+        sizes.mu,
+        sizes.lambda,
+        if plus { "plus" } else { "offspring-only" }
     );
     eprintln!(
         "Terminal means: genome diversity / mutation probability / SD of n*p, split by outcome"
@@ -340,7 +362,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 };
                 group.add(&trial.samples.last().unwrap().metrics);
                 if interval.is_some() {
-                    write_trace(&mut csv, problem, name, &trial)?;
+                    write_trace(&mut csv, problem, name, plus, &trial)?;
                 }
             }
             let summary = summarize(&outcomes);
@@ -379,7 +401,7 @@ fn distance_from_bit_counts_matches_exhaustive_pairs() {
             1,
             |_| 0.0,
             |_, size| initialize(123, size),
-            Sizes::new(mu, None).unwrap(),
+            Sizes::new(mu, None, false).unwrap(),
             false,
             Mutation::Fixed,
         )
@@ -392,10 +414,11 @@ fn distance_from_bit_counts_matches_exhaustive_pairs() {
 
 #[test]
 fn survivor_and_offspring_counts_are_independent() {
-    assert!(Sizes::new(0, None).is_err());
-    assert!(Sizes::new(8, Some(0)).is_err());
-    assert!(Sizes::new(usize::MAX, None).is_err());
-    let sizes = Sizes::new(4096, Some(128)).unwrap();
+    assert!(Sizes::new(0, None, false).is_err());
+    assert!(Sizes::new(8, Some(0), false).is_err());
+    assert!(Sizes::new(usize::MAX, None, false).is_err());
+    assert!(Sizes::new(4096, Some(128), false).is_err());
+    let sizes = Sizes::new(4096, Some(128), true).unwrap();
     let experiment = Experiment {
         target: 1.0,
         budget: 4096 + 2 * 128,
@@ -434,7 +457,7 @@ fn neutral_drift_starts_with_identical_genomes_and_rates() {
         1,
         |_| 0.0,
         homogeneous,
-        Sizes::new(8, None).unwrap(),
+        Sizes::new(8, None, false).unwrap(),
         false,
         Mutation::InheritedHeavy,
     )
@@ -466,7 +489,7 @@ fn equal_starts_and_terminal_csv_for_budget_exhaustion() {
         2,
         support::jump3,
         initialize,
-        Sizes::new(8, None).unwrap(),
+        Sizes::new(8, None, false).unwrap(),
         false,
         Mutation::Fixed,
     );
@@ -475,7 +498,7 @@ fn equal_starts_and_terminal_csv_for_budget_exhaustion() {
         2,
         support::jump3,
         initialize,
-        Sizes::new(8, None).unwrap(),
+        Sizes::new(8, None, false).unwrap(),
         true,
         Mutation::Heritable,
     ) {
@@ -487,7 +510,7 @@ fn equal_starts_and_terminal_csv_for_budget_exhaustion() {
             baseline.samples[0].metrics.diversity
         );
         let mut csv = Vec::new();
-        write_trace(&mut csv, "Jump3", "both", &paired).unwrap();
+        write_trace(&mut csv, "Jump3", "both", false, &paired).unwrap();
         let line = String::from_utf8(csv).unwrap();
         assert_eq!(line.lines().count(), 1);
         assert!(line.ends_with(",true,false\n"));

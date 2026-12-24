@@ -1,5 +1,5 @@
 //! Matched-seed experiments. Each replication starts with a fresh engine and operators.
-use crate::{Engine, Individual, Operators, Parents, Plan, PlanError, Rng, Stats};
+use crate::{Engine, Individual, Lifecycle, Plan, PlanError, Stats};
 use std::{fmt, num::NonZeroU64};
 
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +27,30 @@ pub struct Trial<T> {
     pub samples: Vec<Sample<T>>,
 }
 
+impl<T> Trial<T> {
+    /// Estimate when `best_ever` first reached at least `target`. Returns `None`
+    /// for a disabled (empty) trace or a NaN target. Pass the resulting outcomes
+    /// to [`summarize`] to compare targets without rerunning the search.
+    ///
+    /// Charge all founders and complete batches through the first qualifying
+    /// sample. Sampling every generation gives exact batch timing; sparse traces
+    /// give an upper bound, with no interpolation back to an interval boundary.
+    /// Misses are censored at actual final spend, even if the original target
+    /// stopped the run early. Use an unreachable run target for full trajectories.
+    pub fn attainment(&self, target: f64) -> Option<Outcome> {
+        if self.samples.is_empty() || target.is_nan() {
+            return None;
+        }
+        let index = self.samples.partition_point(|s| s.stats.best_ever < target);
+        let hit = self.samples.get(index);
+        Some(Outcome {
+            seed: self.outcome.seed,
+            reached: hit.is_some(),
+            stats: hit.map_or(self.outcome.stats, |s| s.stats),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Outcome {
     pub seed: u64,
@@ -38,6 +62,10 @@ pub struct Outcome {
 pub struct Summary {
     pub trials: usize,
     pub successes: usize,
+    /// Mean cost across all trials, charging misses their actual final spend.
+    /// This estimates mean time restricted to a common cap only when misses
+    /// share that cap. None for an empty set of trials.
+    pub mean_restricted_evaluations: Option<f64>,
     /// Conditional on success. None when no trial reached the target.
     pub median_evaluations: Option<f64>,
     /// Total evaluations (failures included) divided by successes.
@@ -58,6 +86,8 @@ pub fn summarize(trials: &[Outcome]) -> Summary {
     Summary {
         trials: trials.len(),
         successes: n,
+        mean_restricted_evaluations: (!trials.is_empty())
+            .then(|| total as f64 / trials.len() as f64),
         median_evaluations: (n != 0).then(|| (hits[(n - 1) / 2] as f64 + hits[n / 2] as f64) / 2.0),
         evaluations_per_success: (n != 0).then(|| total as f64 / n as f64),
     }
@@ -84,6 +114,18 @@ impl fmt::Display for ExperimentError {
 }
 impl std::error::Error for ExperimentError {}
 
+/// Initialize trials with shared plan controls or one parameter genome per solution.
+pub enum Initial<G, K> {
+    Genomes(Vec<G>),
+    Individuals(Vec<(G, K)>),
+}
+
+impl<G, K> From<Vec<G>> for Initial<G, K> {
+    fn from(genomes: Vec<G>) -> Self {
+        Self::Genomes(genomes)
+    }
+}
+
 impl Experiment {
     /// Repeat a configuration over the supplied seeds. Reuse the same deterministic
     /// initializer and seed sequence to compare treatments. Build stateful operators
@@ -93,38 +135,41 @@ impl Experiment {
     /// next batch would exceed the budget. The last batch is never silently resized.
     /// Each distinct sampled generation appears only once, at its actual cost.
     /// This iterator is lazy. Keep only the outcomes when streaming long traces.
-    pub fn run<G, K, S, H, B, M, V, A, T>(
+    pub fn run<G, K, L, I, T>(
         self,
         seeds: impl IntoIterator<Item = u64>,
-        mut initialize: impl FnMut(u64) -> Vec<G>,
+        mut initialize: impl FnMut(u64) -> I,
         plan: Plan<K>,
         fitness: impl Fn(&G) -> f64,
-        mut operators: impl FnMut() -> Operators<S, H, B, M, V, A>,
+        mut operators: impl FnMut() -> L,
         mut measure: impl FnMut(&[Individual<G, K>], &Plan<K>) -> T,
     ) -> impl Iterator<Item = Result<Trial<T>, ExperimentError>>
     where
         G: Clone,
         K: Clone,
-        S: FnMut(&[Individual<G, K>], &[usize], &K, &mut Rng) -> usize,
-        H: FnMut(&Parents<G, K>, &K, &mut K, &mut Rng),
-        B: FnMut(&Parents<G, K>, &K, &mut G, &mut Rng),
-        M: FnMut(&mut G, &K, &mut Rng),
-        V: FnMut(&mut [Individual<G, K>], usize, &Plan<K>, &mut Rng),
-        A: FnMut(&Stats, &mut Plan<K>),
+        L: Lifecycle<G, K>,
+        I: Into<Initial<G, K>>,
     {
         seeds.into_iter().map(move |seed| {
             if self.target.is_nan() {
                 return Err(ExperimentError::InvalidTarget);
             }
-            let initial = initialize(seed);
-            if initial.is_empty() || initial.len() as u64 > self.budget {
+            let initial = initialize(seed).into();
+            let size = match &initial {
+                Initial::Genomes(g) => g.len(),
+                Initial::Individuals(p) => p.len(),
+            };
+            if size == 0 || size as u64 > self.budget {
                 return Err(ExperimentError::InvalidPopulation {
                     seed,
-                    size: initial.len(),
+                    size,
                     budget: self.budget,
                 });
             }
-            let mut engine = Engine::new(seed, initial, plan.clone(), &fitness);
+            let mut engine = match initial {
+                Initial::Genomes(g) => Engine::new(seed, g, plan.clone(), &fitness),
+                Initial::Individuals(p) => Engine::with_controls(seed, p, plan.clone(), &fitness),
+            };
             let mut ops = operators();
             let mut samples = Vec::new();
             let mut last_bucket = None;
