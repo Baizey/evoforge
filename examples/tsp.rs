@@ -53,7 +53,7 @@ fn main() -> Result<(), evoforge::PlanError> {
         inherit: global,
         breed: ordered,
         mutate: swap,
-        survive: elitist,
+        survive: offspring_only,
         adapt: fixed,
     };
     while engine.stats().stagnant < 100 && engine.stats().generation < 2000 {

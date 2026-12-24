@@ -20,7 +20,7 @@ fn main() -> Result<(), evoforge::PlanError> {
         inherit: global,
         breed: uniform_bits,
         mutate: flip_bits,
-        survive: elitist,
+        survive: offspring_only,
         adapt: fixed,
     };
     while engine.stats().best_ever < 64.0 && engine.stats().generation < 1000 {

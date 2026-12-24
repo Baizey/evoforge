@@ -37,7 +37,7 @@ fn custom_genome_and_controls_change_between_generations() {
         Engine::with_controls(19, initial, plan, |g| g.0.iter().map(|&x| x as f64).sum());
     let mut ops = Operators {
         select: |_: &[Individual<Genome, Settings>], drawn: &[usize], _: &Settings, _: &mut Rng| {
-            drawn.len()
+            Some(drawn.len())
         },
         inherit: |p: &Parents<Genome, Settings>, k: &Settings, out: &mut Settings, _: &mut Rng| {
             out.step = p.iter().map(|i| i.controls().step).sum::<u8>() + k.step;
@@ -50,7 +50,7 @@ fn custom_genome_and_controls_change_between_generations() {
         },
         mutate: |g: &mut Genome, k: &Settings, _: &mut Rng| g.0.push(k.step),
         survive: offspring_only,
-        adapt: |_: &Stats, plan: &mut Plan<Settings>| {
+        adapt: |_: &Stats, _: &[Individual<Genome, Settings>], plan: &mut Plan<Settings>| {
             plan.parents = 1;
             plan.survivors = 4;
             plan.offspring = 4;
@@ -138,16 +138,16 @@ fn one_fifth_retains_fractional_growth_and_respects_bounds() {
     let mut config = plan();
     config.offspring = 1;
     for _ in 0..4 {
-        adjust(&stats, &mut config);
+        adjust(&stats, engine.population(), &mut config);
     }
     assert_eq!(config.offspring, 2);
     for _ in 0..20 {
-        adjust(&stats, &mut config);
+        adjust(&stats, engine.population(), &mut config);
     }
     assert_eq!(config.offspring, 4);
     stats.improved = true;
     for _ in 0..4 {
-        adjust(&stats, &mut config);
+        adjust(&stats, engine.population(), &mut config);
     }
     assert_eq!(config.offspring, 1);
 }

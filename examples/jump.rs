@@ -21,9 +21,11 @@ fn main() -> Result<(), evoforge::PlanError> {
         inherit: heritable_rate(1.5, 0.5 / 64.0, 6.0 / 64.0),
         breed: clone_first,
         mutate: flip_bits,
-        survive: elitist,
-        adapt: move |stats: &evoforge::Stats, plan: &mut Plan<Rates>| {
-            adjust_lambda(stats, plan);
+        survive: offspring_only,
+        adapt: move |stats: &evoforge::Stats,
+                     survivors: &[evoforge::Individual<u64, Rates>],
+                     plan: &mut Plan<Rates>| {
+            adjust_lambda(stats, survivors, plan);
             // Vary μ separately. Never request more new survivors than λ permits.
             plan.survivors = (plan.offspring / 4).clamp(4, 32);
         },

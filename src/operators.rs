@@ -3,6 +3,7 @@ mod heavy_tail;
 pub use heavy_tail::{HeavyTail, heavy_tail_rate};
 
 use crate::{Individual, Parents, Plan, Rng, RngExt, Stats};
+use rand::seq::SliceRandom;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rates {
@@ -19,10 +20,18 @@ pub fn tournament<G>(
     _: &[usize],
     rates: &Rates,
     rng: &mut Rng,
+) -> Option<usize> {
+    Some(tournament_index(population, rates.tournament, rng))
+}
+
+pub(crate) fn tournament_index<G, K>(
+    population: &[Individual<G, K>],
+    draws: usize,
+    rng: &mut Rng,
 ) -> usize {
-    assert!(rates.tournament > 0);
+    assert!(draws > 0);
     let mut winner = rng.random_range(0..population.len());
-    for _ in 1..rates.tournament {
+    for _ in 1..draws {
         let i = rng.random_range(0..population.len());
         if population[i].fitness() > population[winner].fitness() {
             winner = i;
@@ -63,29 +72,35 @@ pub fn clone_first<G: Clone, K>(parents: &Parents<G, K>, _: &K, child: &mut G, _
 /// Uniform crossover: one parent clones, two use a single mask, and larger
 /// families draw an independent, uniformly chosen donor per bit.
 pub fn uniform_bits(parents: &Parents<u64, Rates>, rates: &Rates, child: &mut u64, rng: &mut Rng) {
-    let first = *parents[0].genome();
     *child = if parents.count() == 1 || !rng.random_bool(rates.crossover) {
-        first
-    } else if parents.count() == 2 {
+        *parents[0].genome()
+    } else {
+        uniform_word(parents.count(), |i| *parents[i].genome(), rng)
+    };
+}
+
+pub(crate) fn uniform_word(count: usize, word: impl Fn(usize) -> u64, rng: &mut Rng) -> u64 {
+    let first = word(0);
+    if count == 2 {
         let mask: u64 = rng.random();
-        (first & mask) | (parents[1].genome() & !mask)
-    } else if parents.count() <= 4 {
+        (first & mask) | (word(1) & !mask)
+    } else if count <= 4 {
         // Reservoir sampling per bit: donor i replaces the current choice
         // with probability 1/(i+1). For large families, draw donors directly.
         let mut bits = first;
-        for i in 1..parents.count() {
+        for i in 1..count {
             let mask = sample_mask(1.0 / (i + 1) as f64, rng);
-            bits = (bits & !mask) | (parents[i].genome() & mask);
+            bits = (bits & !mask) | (word(i) & mask);
         }
         bits
     } else {
         let mut bits = 0;
         for bit in 0..64 {
-            let donor = rng.random_range(0..parents.count());
-            bits |= parents[donor].genome() & (1 << bit);
+            let donor = rng.random_range(0..count);
+            bits |= word(donor) & (1 << bit);
         }
         bits
-    };
+    }
 }
 
 // Compare 64 independent random binary fractions to p in parallel. Each word
@@ -113,7 +128,11 @@ fn sample_mask(mut p: f64, rng: &mut Rng) -> u64 {
 
 /// Flip each bit independently with the child's mutation probability.
 pub fn flip_bits(bits: &mut u64, rates: &Rates, rng: &mut Rng) {
-    let strength = rates.mutation * 64.0;
+    flip_word(bits, rates.mutation, rng);
+}
+
+fn flip_word(bits: &mut u64, p: f64, rng: &mut Rng) {
+    let strength = p * 64.0;
     let k = strength as u64;
     // Short binary fractions take at most three draws in the general kernel.
     if k < 64 && k & 7 != 0 && k as f64 == strength {
@@ -131,7 +150,7 @@ pub fn flip_bits(bits: &mut u64, rates: &Rates, rng: &mut Rng) {
         }
         *bits ^= mask;
     } else {
-        *bits ^= sample_mask(rates.mutation, rng);
+        *bits ^= sample_mask(p, rng);
     }
 }
 
@@ -139,8 +158,10 @@ pub fn flip_bits(bits: &mut u64, rates: &Rates, rng: &mut Rng) {
 /// sparse rates, skip unchanged spans using geometric gaps rather than scanning
 /// every word. Pair with a single [heavy_tail_rate] draw per genome, not per word.
 pub fn flip_words<G: AsMut<[u64]>>(genome: &mut G, rates: &Rates, rng: &mut Rng) {
-    let words = genome.as_mut();
-    let p = rates.mutation;
+    flip_slice(genome.as_mut(), rates.mutation, rng);
+}
+
+pub(crate) fn flip_slice(words: &mut [u64], p: f64, rng: &mut Rng) {
     assert!((0.0..=1.0).contains(&p));
     if p == 0.0 || words.is_empty() {
         return;
@@ -148,7 +169,7 @@ pub fn flip_words<G: AsMut<[u64]>>(genome: &mut G, rates: &Rates, rng: &mut Rng)
     // A single f64 uniform cannot resolve arbitrarily rare first-position hits.
     if !(f64::EPSILON..1.0 / 64.0).contains(&p) || words.len() == 1 {
         for word in words {
-            flip_bits(word, rates, rng);
+            flip_word(word, p, rng);
         }
         return;
     }
@@ -182,12 +203,18 @@ pub fn swap<G: AsMut<[T]>, T>(genome: &mut G, rates: &Rates, rng: &mut Rng) {
 pub fn elitist<G, K>(pool: &mut [Individual<G, K>], _: usize, plan: &Plan<K>, _: &mut Rng) {
     if plan.survivors < pool.len() {
         pool.select_nth_unstable_by(plan.survivors - 1, |a, b| {
-            b.fitness().total_cmp(&a.fitness())
+            b.fitness()
+                .partial_cmp(&a.fitness())
+                .expect("scores cannot be NaN")
         });
     }
 }
 
-/// (μ, λ) selection. Requires at least μ offspring.
+/// (μ, λ) selection. Parents retire unconditionally. Shuffle offspring before
+/// partitioning so equal-fitness survival is independent of birth order.
+/// Requires at least μ offspring. When used as a bare callback, the caller
+/// must ensure this **before** stepping: callbacks cannot preflight a plan.
+/// [`crate::parameters::Mainline`] checks it before any draws or scoring.
 pub fn offspring_only<G, K>(
     pool: &mut [Individual<G, K>],
     old: usize,
@@ -198,6 +225,7 @@ pub fn offspring_only<G, K>(
         plan.survivors <= plan.offspring,
         "offspring-only selection requires λ >= μ"
     );
+    pool[old..].shuffle(rng);
     elitist(&mut pool[old..], 0, plan, rng);
     // Forward swaps also work when the source and destination ranges overlap.
     for i in 0..plan.survivors {
@@ -205,15 +233,19 @@ pub fn offspring_only<G, K>(
     }
 }
 
-pub fn fixed<K>(_: &Stats, _: &mut Plan<K>) {}
+pub fn fixed<G, K>(_: &Stats, _: &[Individual<G, K>], _: &mut Plan<K>) {}
 
 /// One-fifth success rule for λ: shrink on strict improvement, otherwise grow
 /// by the fourth root of the factor. Keep fractional progress across generations.
-pub fn one_fifth<K>(factor: f64, min: usize, max: usize) -> impl FnMut(&Stats, &mut Plan<K>) {
+pub fn one_fifth<G, K>(
+    factor: f64,
+    min: usize,
+    max: usize,
+) -> impl FnMut(&Stats, &[Individual<G, K>], &mut Plan<K>) {
     assert!(factor.is_finite() && factor > 1.0 && min > 0 && min <= max);
     let growth = factor.sqrt().sqrt();
     let mut previous = None;
-    move |stats, plan| {
+    move |stats, _, plan| {
         let lambda = match previous {
             Some((rounded, value)) if rounded == plan.offspring => value,
             _ => plan.offspring as f64,

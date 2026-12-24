@@ -47,7 +47,7 @@ fn uniform_crossover_uses_all_donors_without_bias() {
             let mut engine = Engine::new(7, initial, plan, |_| 0.0);
             let mut ops = Operators {
                 select: |_: &[Individual<u64, Rates>], drawn: &[usize], _: &Rates, _: &mut Rng| {
-                    drawn.len()
+                    Some(drawn.len())
                 },
                 inherit: global,
                 breed: uniform_bits,

@@ -9,7 +9,7 @@ pub struct Plan<K> {
     pub survivors: usize,
     /// Number to generate (λ).
     pub offspring: usize,
-    /// Number of selection calls per child. The selector decides whether draws repeat.
+    /// Upper bound on parent draws per child. A selector may stop earlier.
     pub parents: usize,
     /// Arbitrary operator-specific parameters.
     pub controls: K,
@@ -41,7 +41,28 @@ pub struct Parents<'a, G, K> {
     indices: &'a [usize],
 }
 
-impl<G, K> Parents<'_, G, K> {
+impl<'a, G, K> Parents<'a, G, K> {
+    /// Borrow an ordered, nonempty family. Panics on an invalid index.
+    pub fn new(population: &'a [Individual<G, K>], indices: &'a [usize]) -> Self {
+        assert!(
+            indices.iter().all(|&i| i < population.len()),
+            "invalid parent index"
+        );
+        Self::selected(population, indices)
+    }
+
+    pub(crate) fn selected(population: &'a [Individual<G, K>], indices: &'a [usize]) -> Self {
+        assert!(!indices.is_empty(), "each child needs a primary parent");
+        Self {
+            population,
+            indices,
+        }
+    }
+
+    /// Resident indices in draw order, including repeated slots.
+    pub fn indices(&self) -> &[usize] {
+        self.indices
+    }
     pub fn count(&self) -> usize {
         self.indices.len()
     }
@@ -62,6 +83,11 @@ pub struct Stats {
     pub generation: u64,
     pub evaluations: u64,
     pub current_best: f64,
+    /// Best survivor fitness before this generation (same as current at initialization).
+    pub previous_best: f64,
+    /// Population means, absent when scores or their sum are nonfinite.
+    pub previous_mean: Option<f64>,
+    pub current_mean: Option<f64>,
     /// Includes evaluated children that did not survive.
     pub best_ever: f64,
     /// Did any child strictly beat the previous population's best?
@@ -72,7 +98,8 @@ pub struct Stats {
 
 /// Independent functions or stateful closures. Each field is statically dispatched.
 pub struct Operators<S, H, B, M, V, A> {
-    /// Return a valid population index, given the indices already drawn for this child.
+    /// Draw an index from the population. After the first draw, None ends this
+    /// family early. The prefix contains exactly the parents already drawn.
     pub select: S,
     /// Overwrite the child's recycled parameters from the plan and/or its parents.
     pub inherit: H,
@@ -82,8 +109,79 @@ pub struct Operators<S, H, B, M, V, A> {
     pub mutate: M,
     /// Reorder [old population | offspring], putting survivors first.
     pub survive: V,
-    /// Adjust the next generation's plan after updating statistics.
+    /// Adjust the next plan using the population transition and current survivors.
     pub adapt: A,
+}
+
+/// The engine owns storage, scoring, and accounting. A lifecycle owns all
+/// reproductive decisions. [Operators] composes one from individual callbacks.
+pub trait Lifecycle<G, K> {
+    /// Check additional constraints before any sampling, scoring or resizing.
+    fn validate(&self, _plan: &Plan<K>) -> Result<(), PlanError> {
+        Ok(())
+    }
+    /// Overwrite both recycled outputs. The index slice is reusable scratch
+    /// space, with length equal to the current parent cap.
+    fn reproduce(
+        &mut self,
+        population: &[Individual<G, K>],
+        shared: &K,
+        indices: &mut [usize],
+        genome: &mut G,
+        controls: &mut K,
+        rng: &mut Rng,
+    );
+    fn survive(&mut self, pool: &mut [Individual<G, K>], old: usize, plan: &Plan<K>, rng: &mut Rng);
+    fn adapt(&mut self, stats: &Stats, survivors: &[Individual<G, K>], plan: &mut Plan<K>);
+}
+
+impl<G, K, S, H, B, M, V, A> Lifecycle<G, K> for Operators<S, H, B, M, V, A>
+where
+    S: FnMut(&[Individual<G, K>], &[usize], &K, &mut Rng) -> Option<usize>,
+    H: FnMut(&Parents<G, K>, &K, &mut K, &mut Rng),
+    B: FnMut(&Parents<G, K>, &K, &mut G, &mut Rng),
+    M: FnMut(&mut G, &K, &mut Rng),
+    V: FnMut(&mut [Individual<G, K>], usize, &Plan<K>, &mut Rng),
+    A: FnMut(&Stats, &[Individual<G, K>], &mut Plan<K>),
+{
+    fn reproduce(
+        &mut self,
+        population: &[Individual<G, K>],
+        shared: &K,
+        indices: &mut [usize],
+        genome: &mut G,
+        controls: &mut K,
+        rng: &mut Rng,
+    ) {
+        let mut used = 0;
+        while used < indices.len() {
+            let Some(index) = (self.select)(population, &indices[..used], shared, rng) else {
+                break;
+            };
+            assert!(
+                index < population.len(),
+                "selector returned an invalid parent index"
+            );
+            indices[used] = index;
+            used += 1;
+        }
+        let parents = Parents::selected(population, &indices[..used]);
+        (self.inherit)(&parents, shared, controls, rng);
+        (self.breed)(&parents, controls, genome, rng);
+        (self.mutate)(genome, controls, rng);
+    }
+    fn survive(
+        &mut self,
+        pool: &mut [Individual<G, K>],
+        old: usize,
+        plan: &Plan<K>,
+        rng: &mut Rng,
+    ) {
+        (self.survive)(pool, old, plan, rng);
+    }
+    fn adapt(&mut self, stats: &Stats, survivors: &[Individual<G, K>], plan: &mut Plan<K>) {
+        (self.adapt)(stats, survivors, plan);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +189,7 @@ pub enum PlanError {
     NoParents,
     NoOffspring,
     InvalidSurvivors,
+    NotEnoughOffspring,
     PopulationOverflow,
 }
 
@@ -100,6 +199,7 @@ impl fmt::Display for PlanError {
             Self::NoParents => "each child needs at least one parent",
             Self::NoOffspring => "each generation needs at least one offspring",
             Self::InvalidSurvivors => "survivors must be in 1..=population + offspring",
+            Self::NotEnoughOffspring => "offspring-only selection requires λ >= μ",
             Self::PopulationOverflow => "population or parent storage exceeds capacity",
         })
     }
@@ -133,6 +233,11 @@ fn best<G, K>(population: &[Individual<G, K>]) -> &Individual<G, K> {
         .iter()
         .reduce(|a, b| if b.fitness > a.fitness { b } else { a })
         .unwrap()
+}
+
+fn mean<G, K>(population: &[Individual<G, K>]) -> Option<f64> {
+    let sum = population.iter().map(Individual::fitness).sum::<f64>();
+    sum.is_finite().then(|| sum / population.len() as f64)
 }
 
 fn score<G, K>(individual: &mut Individual<G, K>, fitness: &impl Fn(&G) -> f64) {
@@ -188,10 +293,14 @@ impl<G: Clone, K: Clone, F: Fn(&G) -> f64> Engine<G, K, F> {
         let live = slots.len();
         assert!(live > 0, "initial population must not be empty");
         let record = best(&slots).clone();
+        let initial_mean = mean(&slots);
         let stats = Stats {
             generation: 0,
             evaluations: live as u64,
             current_best: record.fitness,
+            previous_best: record.fitness,
+            previous_mean: initial_mean,
+            current_mean: initial_mean,
             best_ever: record.fitness,
             improved: false,
             stagnant: 0,
@@ -232,44 +341,35 @@ impl<G: Clone, K: Clone, F: Fn(&G) -> f64> Engine<G, K, F> {
         self.stats
     }
 
+    /// Preallocate reusable slots for up to this many candidates (residents
+    /// plus newborns) and parent draws. No extra evaluations or RNG draws.
+    /// Does not reserve internal storage owned by operators or observers.
+    pub fn reserve(&mut self, candidates: usize, parents: usize) {
+        if self.slots.len() < candidates {
+            self.slots.resize(candidates, self.slots[0].clone());
+        }
+        if self.indices.len() < parents {
+            self.indices.resize(parents, 0);
+        }
+    }
+
     /// Run one generation. Structural plan errors are returned before any draws
     /// or operator calls. Operator-specific preconditions are the caller's responsibility.
-    pub fn step<S, H, B, M, V, A>(
-        &mut self,
-        ops: &mut Operators<S, H, B, M, V, A>,
-    ) -> Result<Stats, PlanError>
-    where
-        S: FnMut(&[Individual<G, K>], &[usize], &K, &mut Rng) -> usize,
-        H: FnMut(&Parents<G, K>, &K, &mut K, &mut Rng),
-        B: FnMut(&Parents<G, K>, &K, &mut G, &mut Rng),
-        M: FnMut(&mut G, &K, &mut Rng),
-        V: FnMut(&mut [Individual<G, K>], usize, &Plan<K>, &mut Rng),
-        A: FnMut(&Stats, &mut Plan<K>),
-    {
+    pub fn step(&mut self, ops: &mut impl Lifecycle<G, K>) -> Result<Stats, PlanError> {
         let count = self.plan.candidate_count::<G>(self.live)?;
-        if self.slots.len() < count {
-            self.slots.resize(count, self.slots[0].clone());
-        }
-        self.indices.resize(self.plan.parents, 0);
+        ops.validate(&self.plan)?;
+        self.reserve(count, self.plan.parents);
         let (population, children) = self.slots[..count].split_at_mut(self.live);
         let controls = &self.plan.controls;
         for child in &mut *children {
-            for draw in 0..self.indices.len() {
-                let index =
-                    (ops.select)(population, &self.indices[..draw], controls, &mut self.rng);
-                assert!(
-                    index < population.len(),
-                    "selector returned an invalid parent index"
-                );
-                self.indices[draw] = index;
-            }
-            let parents = Parents {
+            ops.reproduce(
                 population,
-                indices: &self.indices,
-            };
-            (ops.inherit)(&parents, controls, &mut child.controls, &mut self.rng);
-            (ops.breed)(&parents, &child.controls, &mut child.genome, &mut self.rng);
-            (ops.mutate)(&mut child.genome, &child.controls, &mut self.rng);
+                controls,
+                &mut self.indices[..self.plan.parents],
+                &mut child.genome,
+                &mut child.controls,
+                &mut self.rng,
+            );
         }
         (self.evaluate)(children, &self.fitness);
         let winner = best(children);
@@ -283,7 +383,7 @@ impl<G: Clone, K: Clone, F: Fn(&G) -> f64> Engine<G, K, F> {
         } else {
             self.stats.stagnant += 1;
         }
-        (ops.survive)(
+        ops.survive(
             &mut self.slots[..count],
             self.live,
             &self.plan,
@@ -292,8 +392,11 @@ impl<G: Clone, K: Clone, F: Fn(&G) -> f64> Engine<G, K, F> {
         self.live = self.plan.survivors;
         self.stats.generation += 1;
         self.stats.evaluations += self.plan.offspring as u64;
+        self.stats.previous_best = self.stats.current_best;
+        self.stats.previous_mean = self.stats.current_mean;
         self.stats.current_best = best(self.population()).fitness;
-        (ops.adapt)(&self.stats, &mut self.plan);
+        self.stats.current_mean = mean(self.population());
+        ops.adapt(&self.stats, &self.slots[..self.live], &mut self.plan);
         Ok(self.stats)
     }
 }

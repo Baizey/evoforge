@@ -33,6 +33,57 @@ fn steady_state_reuses_genomes_and_parent_storage() {
 }
 
 #[test]
+fn warmed_self_adaptation_and_observation_reuse_storage() {
+    use evoforge::parameters::{self, Aggregate, Mainline, Parameters, Space, Trace};
+    let min = Parameters {
+        parents: 1,
+        parameter_parents: 1,
+        splits: 0,
+        strength: 0.0,
+        switch: 0.0,
+        parameter_step: 0.0,
+        ..Parameters::default()
+    };
+    let max = Parameters {
+        parents: 5,
+        parameter_parents: 5,
+        splits: 127,
+        strength: 8.0,
+        tail: 1.0,
+        shape: 1,
+        independent: 1.0,
+        blend: 1.0,
+        parameter_rate: 1.0,
+        parameter_step: 1.0,
+        ..Parameters::default()
+    };
+    let space = Space::new(128, &[1.5, 2.0], min, max);
+    let plan = Plan {
+        survivors: 16,
+        offspring: 32,
+        parents: 5,
+        controls: space.seed(max),
+    };
+    let mut engine = Engine::new(42, [[0u64; 2]; 16], plan, |g| g[0].count_ones() as f64);
+    let mut trace = Trace::new(&space);
+    let mut ops = Mainline::new(
+        3,
+        space.inherit(Aggregate::Median),
+        parameters::multipoint,
+        space.packed(),
+    );
+    engine.step(&mut ops).unwrap();
+    trace.measure(engine.population());
+    let info = allocation_counter::measure(|| {
+        for _ in 0..100 {
+            engine.step(&mut ops).unwrap();
+            std::hint::black_box(trace.measure(engine.population()));
+        }
+    });
+    assert_eq!(info.count_total, 0);
+}
+
+#[test]
 fn moving_heavy_tail_and_packed_flips_allocate_only_at_setup() {
     use rand::SeedableRng;
     let mut rng = evoforge::Rng::seed_from_u64(31);
